@@ -1,0 +1,241 @@
+esphome:
+  name: ld2410-livingroom
+  friendly_name: LD2410-LivingRoom
+
+esp32:
+  board: esp32-c6-devkitc-1
+  framework:
+    type: esp-idf
+
+# Enable logging
+logger:
+  level: INFO
+  logs:
+    ld2410: INFO
+    uart: WARN
+
+# Enable Home Assistant API
+api:
+  encryption:
+    key: "hLL/fp2oGvKRwXVaQon8tWzP1JhFgiwtcpHdrr9ZR+g="
+
+ota:
+  - platform: esphome
+    password: "f14581c3d438c7050e7120da69f4a9f7"
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+  # Enable fallback hotspot (captive portal) in case wifi connection fails
+  ap:
+    ssid: "Ld2410-Livingroom"
+    password: "MvLgGmFxmNf0"
+
+#Optional: Web server for debugging
+web_server:
+  port: 80
+
+# UART configuration for LD2410
+uart:
+  id: uart_bus
+  tx_pin: GPIO16 # ESP32 TX (GPIO16) goes to LD2410 RX
+  rx_pin: GPIO17  # ESP32 RX (GPIO17) receives from LD2410 TX
+  baud_rate: 256000
+  parity: NONE
+  stop_bits: 1
+  # UART debug disabled for production
+  # debug:
+  #   direction: BOTH
+  #   dummy_receiver: true
+  #   after:
+  #     delimiter: "\\n"
+  #   sequence:
+  #     - lambda: UARTDebug::log_hex(direction, bytes, ':');
+
+# LD2410 Radar Sensor Configuration
+ld2410:
+  uart_id: uart_bus
+  id: ld2410_radar
+
+# Script for delayed turn-off with cancellation
+script:
+  - id: delayed_turn_off
+    mode: restart  # Restart script if triggered again (cancels previous delay)
+    then:
+      - logger.log: "No target. Waiting 60s before turning Office Light OFF"
+      - delay: 60s  # Production delay
+      - logger.log: "60s elapsed with no presence. Turning Office Light OFF"
+      - switch.turn_off: relay_switch
+      # Optional: Control Home Assistant entity (requires enabling "Home Assistant actions" in ESPHome integration settings)
+      - homeassistant.service:
+          service: switch.turn_off
+          data:
+            entity_id: switch.light_office
+
+# Binary sensor for presence detection
+binary_sensor:
+  - platform: ld2410
+    has_target:
+      name: "Presence"
+      id: presence_sensor
+      on_press:
+        then:
+          - logger.log: "Target detected! Turning Office Light ON"
+          - script.stop: delayed_turn_off  # Cancel any pending turn-off
+          - switch.turn_on: relay_switch
+          # Optional: Control Home Assistant entity (requires enabling "Home Assistant actions" in ESPHome integration settings)
+          - homeassistant.service:
+              service: switch.turn_on
+              data:
+                entity_id: switch.light_office
+      on_release:
+        then:
+          - script.execute: delayed_turn_off  # Start delayed turn-off script
+    has_moving_target:
+      name: "Moving Target"
+      id: moving_target_sensor
+      on_press:
+        then:
+          - logger.log: "Moving target detected - Turning Office Light ON"
+          - script.stop: delayed_turn_off  # Cancel any pending turn-off
+          - switch.turn_on: relay_switch
+          - homeassistant.service:
+              service: switch.turn_on
+              data:
+                entity_id: switch.light_office
+      on_release:
+        then:
+          - logger.log: "Moving target cleared"
+    has_still_target:
+      name: "Still Target"
+      id: still_target_sensor
+      on_press:
+        then:
+          - logger.log: "Still target detected - Turning Office Light ON"
+          - script.stop: delayed_turn_off  # Cancel any pending turn-off
+          - switch.turn_on: relay_switch
+          - homeassistant.service:
+              service: switch.turn_on
+              data:
+                entity_id: switch.light_office
+      on_release:
+        then:
+          - logger.log: "Still target cleared"
+
+# Sensor for distance
+sensor:
+  - platform: ld2410
+    moving_distance:
+      name: "Moving Distance"
+      id: moving_distance_sensor
+    still_distance:
+      name: "Still Distance"
+      id: still_distance_sensor
+    moving_energy:
+      name: "Moving Energy"
+      id: moving_energy_sensor
+    still_energy:
+      name: "Still Energy"
+      id: still_energy_sensor
+    detection_distance:
+      name: "Detection Distance"
+      id: detection_distance_sensor
+
+  # WiFi Signal Strength
+  - platform: wifi_signal
+    name: "WiFi Signal"
+    update_interval: 60s
+
+# Relay/Light Control
+switch:
+  - platform: gpio
+    pin: GPIO4
+    name: "Relay"
+    id: relay_switch
+    restore_mode: RESTORE_DEFAULT_OFF
+
+  # LD2410 Configuration Switches
+  - platform: ld2410
+    engineering_mode:
+      name: "Engineering Mode"
+    bluetooth:
+      name: "Bluetooth"
+
+# Buttons for device control
+button:
+  - platform: restart
+    name: "Restart ESP32"
+
+  # LD2410 control buttons
+  - platform: ld2410
+    factory_reset:
+      name: "Factory Reset LD2410"
+    restart:
+      name: "Restart LD2410"
+    query_params:
+      name: "Query LD2410 Parameters"
+
+# Text sensors for device info
+text_sensor:
+  - platform: wifi_info
+    ip_address:
+      name: "IP Address"
+    ssid:
+      name: "Connected SSID"
+    mac_address:
+      name: "Mac Address"
+
+  - platform: ld2410
+    version:
+      name: "LD2410 Firmware Version"
+
+  - platform: template
+    name: "LD2410 Status"
+    update_interval: 5s
+    lambda: |-
+      // Check if presence detected and light is off, then turn it on
+      if (id(presence_sensor).state && !id(relay_switch).state) {
+        id(relay_switch).turn_on();
+        ESP_LOGD("automation", "Presence detected but light was OFF - turning ON");
+      }
+
+      if (id(presence_sensor).state) {
+        if (id(moving_target_sensor).state && id(still_target_sensor).state) {
+          return {"Moving + Still"};
+        } else if (id(moving_target_sensor).state) {
+          return {"Moving Only"};
+        } else if (id(still_target_sensor).state) {
+          return {"Still Only"};
+        } else {
+          return {"Present (Unknown)"};
+        }
+      } else {
+        return {"No Presence"};
+      }
+
+# Number inputs for gate configuration
+number:
+  - platform: ld2410
+    timeout:
+      name: "Timeout"
+      unit_of_measurement: "s"
+      mode: box  # Allows direct number input instead of slider
+    max_move_distance_gate:
+      name: "Max Move Distance Gate"
+      unit_of_measurement: "gate"
+      mode: box
+    max_still_distance_gate:
+      name: "Max Still Distance Gate"
+      unit_of_measurement: "gate"
+      mode: box
+    light_threshold:
+      name: "Light Threshold"
+      mode: box
+
+# Interval to report uptime
+interval:
+  - interval: 60s
+    then:
+      - logger.log: "Device is running..."
+    
